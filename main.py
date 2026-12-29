@@ -1,4 +1,6 @@
 import hashlib, hmac, json, os, sqlite3, time
+import psycopg
+from psycopg.rows import dict_row
 from contextlib import contextmanager
 from urllib.parse import parse_qsl
 from fastapi import FastAPI, Header, HTTPException
@@ -7,6 +9,7 @@ from fastapi.responses import HTMLResponse
 APP_TITLE = "World of Nations"
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DATABASE_PATH = os.getenv("DATABASE_PATH", "world_of_nations.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SEASON_SECONDS = 28 * 24 * 60 * 60
 AUTH_MAX_AGE_SECONDS = 86400
 WORLDS = [
@@ -36,40 +39,48 @@ TECHS = {
 }
 app = FastAPI(title=APP_TITLE, version="1.0.0")
 
+class PgConnection:
+ def __init__(self, conn): self.conn=conn
+ def execute(self, sql, params=()):
+  sql=sql.replace('BEGIN IMMEDIATE','BEGIN')
+  sql=sql.replace('MIN(food+?,100000)','LEAST(food+%s,100000)')
+  sql=sql.replace('MIN(gold+?,1000000)','LEAST(gold+%s,1000000)')
+  sql=sql.replace('MIN(energy+?,100000)','LEAST(energy+%s,100000)')
+  sql=sql.replace('MIN(research+?,100000)','LEAST(research+%s,100000)')
+  return self.conn.execute(sql.replace('?','%s'), params)
+ def commit(self): self.conn.commit()
+ def rollback(self): self.conn.rollback()
+ def close(self): self.conn.close()
+
 @contextmanager
 def db_connection():
- db=sqlite3.connect(DATABASE_PATH,timeout=25)
- db.row_factory=sqlite3.Row
- try:
-  yield db
+ if DATABASE_URL:
+  db=PgConnection(psycopg.connect(DATABASE_URL,row_factory=dict_row,connect_timeout=15))
+ else:
+  db=sqlite3.connect(DATABASE_PATH,timeout=25); db.row_factory=sqlite3.Row
+ try: yield db
  finally: db.close()
 
 def init_db():
  with db_connection() as db:
-  db.execute("""CREATE TABLE IF NOT EXISTS claims(
-   id INTEGER PRIMARY KEY AUTOINCREMENT, world_id TEXT NOT NULL, country_code TEXT NOT NULL,
-   country_name TEXT NOT NULL, telegram_id INTEGER NOT NULL, username TEXT, display_name TEXT,
-   created_at INTEGER NOT NULL, UNIQUE(world_id,country_code), UNIQUE(world_id,telegram_id))""")
-  db.execute("""CREATE TABLE IF NOT EXISTS nations(
-   world_id TEXT NOT NULL, telegram_id INTEGER NOT NULL, gold INTEGER NOT NULL DEFAULT 500,
-   food INTEGER NOT NULL DEFAULT 300, energy INTEGER NOT NULL DEFAULT 150,
-   research INTEGER NOT NULL DEFAULT 0, buildings TEXT NOT NULL DEFAULT '{}',
-   technologies TEXT NOT NULL DEFAULT '[]', army INTEGER NOT NULL DEFAULT 10,
-   last_tick INTEGER NOT NULL, created_at INTEGER NOT NULL,
-   PRIMARY KEY(world_id,telegram_id))""")
-  db.execute("""CREATE TABLE IF NOT EXISTS seasons(
-   world_id TEXT PRIMARY KEY, season_no INTEGER NOT NULL, started_at INTEGER NOT NULL)""")
-  db.execute("""CREATE TABLE IF NOT EXISTS treaties(
-   id INTEGER PRIMARY KEY AUTOINCREMENT, world_id TEXT NOT NULL, from_id INTEGER NOT NULL,
-   to_id INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-   created_at INTEGER NOT NULL, UNIQUE(world_id,from_id,to_id,kind))""")
-  db.execute("""CREATE TABLE IF NOT EXISTS events(
-   id INTEGER PRIMARY KEY AUTOINCREMENT, world_id TEXT NOT NULL, telegram_id INTEGER NOT NULL,
-   message TEXT NOT NULL, created_at INTEGER NOT NULL)""")
-  for w in WORLDS:
-   db.execute("INSERT OR IGNORE INTO seasons(world_id,season_no,started_at) VALUES(?,1,?)",(w["id"],int(time.time())))
+  if DATABASE_URL:
+   ddl=[
+    """CREATE TABLE IF NOT EXISTS claims(id BIGSERIAL PRIMARY KEY,world_id TEXT NOT NULL,country_code TEXT NOT NULL,country_name TEXT NOT NULL,telegram_id BIGINT NOT NULL,username TEXT,display_name TEXT,created_at BIGINT NOT NULL,UNIQUE(world_id,country_code),UNIQUE(world_id,telegram_id))""",
+    """CREATE TABLE IF NOT EXISTS nations(world_id TEXT NOT NULL,telegram_id BIGINT NOT NULL,gold BIGINT NOT NULL DEFAULT 500,food BIGINT NOT NULL DEFAULT 300,energy BIGINT NOT NULL DEFAULT 150,research BIGINT NOT NULL DEFAULT 0,buildings TEXT NOT NULL DEFAULT '{}',technologies TEXT NOT NULL DEFAULT '[]',army BIGINT NOT NULL DEFAULT 10,last_tick BIGINT NOT NULL,created_at BIGINT NOT NULL,PRIMARY KEY(world_id,telegram_id))""",
+    """CREATE TABLE IF NOT EXISTS seasons(world_id TEXT PRIMARY KEY,season_no BIGINT NOT NULL,started_at BIGINT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS treaties(id BIGSERIAL PRIMARY KEY,world_id TEXT NOT NULL,from_id BIGINT NOT NULL,to_id BIGINT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at BIGINT NOT NULL,UNIQUE(world_id,from_id,to_id,kind))""",
+    """CREATE TABLE IF NOT EXISTS events(id BIGSERIAL PRIMARY KEY,world_id TEXT NOT NULL,telegram_id BIGINT NOT NULL,message TEXT NOT NULL,created_at BIGINT NOT NULL)"""
+   ]
+   for statement in ddl: db.execute(statement)
+   for w in WORLDS: db.execute('INSERT INTO seasons(world_id,season_no,started_at) VALUES(?,1,?) ON CONFLICT(world_id) DO NOTHING',(w['id'],int(time.time())))
+  else:
+   db.execute("""CREATE TABLE IF NOT EXISTS claims(id INTEGER PRIMARY KEY AUTOINCREMENT,world_id TEXT NOT NULL,country_code TEXT NOT NULL,country_name TEXT NOT NULL,telegram_id INTEGER NOT NULL,username TEXT,display_name TEXT,created_at INTEGER NOT NULL,UNIQUE(world_id,country_code),UNIQUE(world_id,telegram_id))""")
+   db.execute("""CREATE TABLE IF NOT EXISTS nations(world_id TEXT NOT NULL,telegram_id INTEGER NOT NULL,gold INTEGER NOT NULL DEFAULT 500,food INTEGER NOT NULL DEFAULT 300,energy INTEGER NOT NULL DEFAULT 150,research INTEGER NOT NULL DEFAULT 0,buildings TEXT NOT NULL DEFAULT '{}',technologies TEXT NOT NULL DEFAULT '[]',army INTEGER NOT NULL DEFAULT 10,last_tick INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(world_id,telegram_id))""")
+   db.execute("CREATE TABLE IF NOT EXISTS seasons(world_id TEXT PRIMARY KEY,season_no INTEGER NOT NULL,started_at INTEGER NOT NULL)")
+   db.execute("""CREATE TABLE IF NOT EXISTS treaties(id INTEGER PRIMARY KEY AUTOINCREMENT,world_id TEXT NOT NULL,from_id INTEGER NOT NULL,to_id INTEGER NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at INTEGER NOT NULL,UNIQUE(world_id,from_id,to_id,kind))""")
+   db.execute("""CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,world_id TEXT NOT NULL,telegram_id INTEGER NOT NULL,message TEXT NOT NULL,created_at INTEGER NOT NULL)""")
+   for w in WORLDS: db.execute('INSERT OR IGNORE INTO seasons(world_id,season_no,started_at) VALUES(?,1,?)',(w['id'],int(time.time())))
   db.commit()
-
 @app.on_event("startup")
 def startup(): init_db()
 
@@ -165,7 +176,7 @@ def claim(world_id:str,country_code:str,x_telegram_init_data:str=Header(default=
    db.execute("INSERT INTO nations(world_id,telegram_id,last_tick,created_at) VALUES(?,?,?,?)",(world_id,uid,int(time.time()),int(time.time())))
    db.execute("INSERT INTO events(world_id,telegram_id,message,created_at) VALUES(?,?,?,?)",(world_id,uid,"کشور "+country[1]+" تأسیس شد.",int(time.time())))
    db.commit()
-  except sqlite3.IntegrityError:
+  except (sqlite3.IntegrityError, psycopg.IntegrityError):
    db.rollback(); raise HTTPException(409,"این کشور به‌تازگی انتخاب شده است.")
   except HTTPException:
    db.rollback(); raise
