@@ -29,7 +29,14 @@ BUILDINGS = {
  "farm":{"name":"مزرعه","cost":100,"food":8,"gold":0,"energy":0,"research":0,"desc":"تولید غذا"},
  "factory":{"name":"کارخانه","cost":180,"food":0,"gold":14,"energy":-2,"research":0,"desc":"درآمد اقتصادی"},
  "power":{"name":"نیروگاه","cost":150,"food":0,"gold":0,"energy":12,"research":0,"desc":"تولید انرژی"},
- "lab":{"name":"مرکز تحقیقات","cost":250,"food":0,"gold":0,"energy":-3,"research":5,"desc":"تولید دانش"}
+ "lab":{"name":"مرکز تحقیقات","cost":250,"food":0,"gold":0,"energy":-3,"research":5,"desc":"تولید دانش"},
+ "market":{"name":"بازار و خرده‌فروشی","cost":10000,"food":0,"gold":0,"energy":0,"research":0,"daily_income":1000,"desc":"درآمد روزانه از مبادلات و خرده‌فروشی"},
+ "craft":{"name":"صنایع دستی","cost":30000,"food":0,"gold":0,"energy":0,"research":0,"daily_income":3000,"desc":"تولید و فروش محصولات بومی"},
+ "logistics":{"name":"حمل‌ونقل و لجستیک","cost":80000,"food":0,"gold":0,"energy":0,"research":0,"daily_income":8000,"desc":"درآمد شبکهٔ حمل‌ونقل و توزیع"},
+ "petrochem":{"name":"مجتمع پتروشیمی","cost":200000,"food":0,"gold":0,"energy":0,"research":0,"daily_income":22000,"desc":"درآمد صنایع پتروشیمی"},
+ "central_bank":{"name":"بانک مرکزی","cost":500000,"food":0,"gold":0,"energy":0,"research":0,"daily_income":60000,"desc":"درآمد خدمات و مدیریت مالی"},
+ "aerospace":{"name":"صنایع هوافضا","cost":1200000,"food":0,"gold":0,"energy":0,"research":0,"daily_income":150000,"desc":"درآمد صنایع پیشرفتهٔ هوافضا"},
+ "stock_market":{"name":"بورس و بازار سرمایه","cost":3000000,"food":0,"gold":0,"energy":0,"research":0,"daily_income":400000,"desc":"درآمد بازار سرمایه"}
 }
 TECHS = {
  "agriculture":{"name":"کشاورزی پیشرفته","cost":120,"desc":"افزایش تولید غذا"},
@@ -69,7 +76,8 @@ def init_db():
     """CREATE TABLE IF NOT EXISTS nations(world_id TEXT NOT NULL,telegram_id BIGINT NOT NULL,gold BIGINT NOT NULL DEFAULT 500,food BIGINT NOT NULL DEFAULT 300,energy BIGINT NOT NULL DEFAULT 150,research BIGINT NOT NULL DEFAULT 0,buildings TEXT NOT NULL DEFAULT '{}',technologies TEXT NOT NULL DEFAULT '[]',army BIGINT NOT NULL DEFAULT 10,last_tick BIGINT NOT NULL,created_at BIGINT NOT NULL,PRIMARY KEY(world_id,telegram_id))""",
     """CREATE TABLE IF NOT EXISTS seasons(world_id TEXT PRIMARY KEY,season_no BIGINT NOT NULL,started_at BIGINT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS treaties(id BIGSERIAL PRIMARY KEY,world_id TEXT NOT NULL,from_id BIGINT NOT NULL,to_id BIGINT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at BIGINT NOT NULL,UNIQUE(world_id,from_id,to_id,kind))""",
-    """CREATE TABLE IF NOT EXISTS events(id BIGSERIAL PRIMARY KEY,world_id TEXT NOT NULL,telegram_id BIGINT NOT NULL,message TEXT NOT NULL,created_at BIGINT NOT NULL)"""
+    """CREATE TABLE IF NOT EXISTS events(id BIGSERIAL PRIMARY KEY,world_id TEXT NOT NULL,telegram_id BIGINT NOT NULL,message TEXT NOT NULL,created_at BIGINT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS income_state(world_id TEXT NOT NULL,telegram_id BIGINT NOT NULL,last_paid BIGINT NOT NULL,remainder DOUBLE PRECISION NOT NULL DEFAULT 0,PRIMARY KEY(world_id,telegram_id))"""
    ]
    for statement in ddl: db.execute(statement)
    for w in WORLDS: db.execute('INSERT INTO seasons(world_id,season_no,started_at) VALUES(?,1,?) ON CONFLICT(world_id) DO NOTHING',(w['id'],int(time.time())))
@@ -79,6 +87,7 @@ def init_db():
    db.execute("CREATE TABLE IF NOT EXISTS seasons(world_id TEXT PRIMARY KEY,season_no INTEGER NOT NULL,started_at INTEGER NOT NULL)")
    db.execute("""CREATE TABLE IF NOT EXISTS treaties(id INTEGER PRIMARY KEY AUTOINCREMENT,world_id TEXT NOT NULL,from_id INTEGER NOT NULL,to_id INTEGER NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at INTEGER NOT NULL,UNIQUE(world_id,from_id,to_id,kind))""")
    db.execute("""CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,world_id TEXT NOT NULL,telegram_id INTEGER NOT NULL,message TEXT NOT NULL,created_at INTEGER NOT NULL)""")
+   db.execute("CREATE TABLE IF NOT EXISTS income_state(world_id TEXT NOT NULL,telegram_id INTEGER NOT NULL,last_paid INTEGER NOT NULL,remainder REAL NOT NULL DEFAULT 0,PRIMARY KEY(world_id,telegram_id))")
    for w in WORLDS: db.execute('INSERT OR IGNORE INTO seasons(world_id,season_no,started_at) VALUES(?,1,?)',(w['id'],int(time.time())))
   db.commit()
 @app.on_event("startup")
@@ -111,6 +120,16 @@ def ensure_nation(db,world_id,uid):
 
 def tick(db,world_id,uid):
  row=ensure_nation(db,world_id,uid); now=int(time.time())
+ income=db.execute("SELECT * FROM income_state WHERE world_id=? AND telegram_id=?",(world_id,uid)).fetchone()
+ if not income:
+  db.execute("INSERT INTO income_state(world_id,telegram_id,last_paid,remainder) VALUES(?,?,?,0)",(world_id,uid,now)); last_paid=now; remainder=0.0
+ else: last_paid=int(income["last_paid"]); remainder=float(income["remainder"])
+ b_income=json.loads(row["buildings"]); daily_income=sum(b_income.get(k,0)*v.get("daily_income",0) for k,v in BUILDINGS.items())
+ elapsed=max(0,min(now-last_paid,7*24*60*60))
+ accrued=remainder+(daily_income*elapsed/86400.0); payout=int(accrued)
+ db.execute("UPDATE income_state SET last_paid=?,remainder=? WHERE world_id=? AND telegram_id=?",(now,accrued-payout,world_id,uid))
+ if payout: db.execute("UPDATE nations SET gold=MIN(gold+?,1000000) WHERE world_id=? AND telegram_id=?",(payout,world_id,uid))
+ row=db.execute("SELECT * FROM nations WHERE world_id=? AND telegram_id=?",(world_id,uid)).fetchone()
  hours=min(24*28,max(0,(now-int(row["last_tick"]))//3600))
  if hours:
   b=json.loads(row["buildings"]); tech=set(json.loads(row["technologies"]))
@@ -127,8 +146,9 @@ def tick(db,world_id,uid):
 def nation_json(row):
  b=json.loads(row["buildings"]); tech=json.loads(row["technologies"])
  upkeep=sum(v for k,v in b.items())*2+int(row["army"])*1
+ daily_income=sum(b.get(k,0)*v.get("daily_income",0) for k,v in BUILDINGS.items())
  return {"gold":row["gold"],"food":row["food"],"energy":row["energy"],"research":row["research"],
-  "buildings":b,"technologies":tech,"army":row["army"],"upkeep_per_hour":upkeep}
+  "buildings":b,"technologies":tech,"army":row["army"],"upkeep_per_hour":upkeep,"daily_income":daily_income,"income_per_5_seconds":daily_income/17280}
 
 def score(row):
  b=json.loads(row["buildings"]); tech=json.loads(row["technologies"])
@@ -339,7 +359,7 @@ h2{font-size:17px;margin:3px 0 12px}h3{font-size:15px;margin:4px 0 9px}.muted{co
 </div><div class="card"><h3>گزارش‌های اخیر</h3><div id="events" class="muted">هنوز گزارشی ثبت نشده است.</div></div>
 </section>
 <section id="page-country" class="page"><div class="card"><h2>اطلاعات کشور</h2><div class="rowline"><b id="countryTitle">کشور</b><span class="badge">عضو جهان</span></div><div class="stats" id="countryStats"></div></div><div class="card"><h3>شاخص‌های ملی</h3><div id="indicators"></div></div></section>
-<section id="page-economy" class="page"><div class="card"><h2>اقتصاد و سرمایه‌گذاری</h2><p class="muted">تولید منابع بر اساس زیرساخت‌های ساخته‌شده، به‌صورت ساعتی محاسبه می‌شود.</p><div class="stats" id="economyStats"></div></div><div class="card"><h3>بخش‌های اقتصادی</h3><div class="hero"><div class="hero-card"><div class="emoji">🌾</div><b>کشاورزی</b><span>تولید و ذخیرهٔ غذا</span></div><div class="hero-card"><div class="emoji">🏗️</div><b>صنعت</b><span>درآمد و توسعهٔ تولید</span></div><div class="hero-card"><div class="emoji">⚡</div><b>انرژی</b><span>زیرساخت انرژی</span></div></div></div></section>
+<section id="page-economy" class="page"><div class="card"><h2>اقتصاد و سرمایه‌گذاری</h2><p class="muted">درآمد ساختمان‌های اقتصادی به‌صورت خودکار و با به‌روزرسانی هر ۵ ثانیه به خزانه واریز می‌شود.</p><div class="stats" id="economyStats"></div><div class="rowline"><span>درآمد روزانهٔ ساختمان‌ها</span><b class="green" id="dailyIncome">۰</b></div><div class="rowline"><span>پرداخت تقریبی هر ۵ ثانیه</span><b class="purple" id="fiveSecIncome">۰</b></div></div><div class="card"><h3>بخش‌های اقتصادی</h3><div class="hero"><div class="hero-card"><div class="emoji">🌾</div><b>کشاورزی</b><span>تولید و ذخیرهٔ غذا</span></div><div class="hero-card"><div class="emoji">🏗️</div><b>صنعت</b><span>درآمد و توسعهٔ تولید</span></div><div class="hero-card"><div class="emoji">⚡</div><b>انرژی</b><span>زیرساخت انرژی</span></div></div></div></section>
 <section id="page-buildings" class="page"><div class="card"><h2>ساخت‌وساز ملی</h2><div id="buildingList"></div></div></section>
 <section id="page-tech" class="page"><div class="card"><h2>پژوهش و فناوری</h2><div id="techList"></div></div></section>
 <section id="page-army" class="page"><div class="card"><h2>دفاع ملی</h2><p class="muted">توان دفاعی در این نسخه به‌شکل شاخص مدیریتی و انتزاعی نمایش داده می‌شود.</p><div id="armyList"></div></div></section>
@@ -368,12 +388,13 @@ document.querySelectorAll('[data-go]').forEach(x=>x.onclick=()=>nav(x.dataset.go
 function renderGlobe(){if(!window.Globe)return;const w=$('globeWrap');globe=Globe()( $('globeViz')).width(w.clientWidth).height(w.clientHeight).backgroundColor('rgba(0,0,0,0)').globeImageUrl('https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg').bumpImageUrl('https://unpkg.com/three-globe/example/img/earth-topology.png').showAtmosphere(true).atmosphereColor('#7e55c9').atmosphereAltitude(.18).pointsData(countryData.map(c=>{const p=coords[c.code]||[0,0];return {...c,lng:p[0],lat:p[1],altitude:.015,radius:c.mine?.48:.32,color:c.mine?'#65e4b2':c.taken?'#ef9b78':'#c4a4ff'}})).pointLat('lat').pointLng('lng').pointAltitude('altitude').pointRadius('radius').pointColor('color').pointResolution(12).pointLabel(d=>d.name+(d.mine?' · کشور شما':d.taken?' · انتخاب‌شده':' · آزاد')).onPointClick(d=>showCountry(d));globe.controls().autoRotate=true;globe.controls().autoRotateSpeed=.32;globe.controls().enableZoom=true;globe.pointOfView({lat:20,lng:15,altitude:2.25},1000)}
 function showCountry(c){const text=c.name+(c.mine?' متعلق به شماست.':c.taken?' قبلاً انتخاب شده است.':' آزاد است.');msg(text);if(!c.taken)msg(text+' برای انتخاب، همین کشور را از فهرست پایین نقشه انتخاب کن.')}
 async function loadCountries(){const d=await api('/api/world/'+world+'/countries');countryData=d.countries;$('countries').innerHTML='';d.countries.forEach(c=>{const b=button(c.name+(c.mine?' · کشور من':c.taken?' · گرفته‌شده':' · آزاد'),async()=>{if(c.taken)return; if(!confirm('کشور '+c.name+' را انتخاب می‌کنی؟'))return;await api('/api/world/'+world+'/claim/'+c.code,'POST');await openDashboard()});b.className='countrybtn'+(c.taken?' taken':'')+(c.mine?' mine':'');$('countries').append(b)});if(globe){globe.pointsData(countryData.map(c=>{const p=coords[c.code]||[0,0];return {...c,lng:p[0],lat:p[1],altitude:.015,radius:c.mine?.48:.32,color:c.mine?'#65e4b2':c.taken?'#ef9b78':'#c4a4ff'}}))}else renderGlobe()}
-async function refresh(){state=await api('/api/world/'+world+'/state');const n=state.nation;$('score').textContent=money(state.score);$('scoreTop').textContent=money(state.score);$('seasonTop').textContent=money(state.season.number);$('homeSeason').textContent='فصل '+money(state.season.number);$('homeCountry').textContent=state.country.country_name;$('countryTitle').textContent=state.country.country_name;$('worldBadge').textContent=boot.worlds.find(x=>x.id===world)?.name||'جهان';$('mapWorldName').textContent=$('worldBadge').textContent;
+async function refresh(loadMap=true){state=await api('/api/world/'+world+'/state');const n=state.nation;$('score').textContent=money(state.score);$('scoreTop').textContent=money(state.score);$('seasonTop').textContent=money(state.season.number);$('homeSeason').textContent='فصل '+money(state.season.number);$('homeCountry').textContent=state.country.country_name;$('countryTitle').textContent=state.country.country_name;$('worldBadge').textContent=boot.worlds.find(x=>x.id===world)?.name||'جهان';$('mapWorldName').textContent=$('worldBadge').textContent;
+$('dailyIncome').textContent=money(n.daily_income);$('fiveSecIncome').textContent=Number(n.income_per_5_seconds||0).toLocaleString('fa-IR',{maximumFractionDigits:2});
 const stats=[['💰 طلا',n.gold],['🌾 غذا',n.food],['⚡ انرژی',n.energy],['🔬 دانش',n.research],['🛡️ توان دفاعی',n.army],['🏗️ ساختمان',Object.values(n.buildings).reduce((a,b)=>a+b,0)]];
 for(const id of ['stats','countryStats','economyStats']){$(id).innerHTML='';stats.slice(0,id==='stats'?6:id==='countryStats'?4:4).forEach(s=>{const d=document.createElement('div');d.className='stat';d.innerHTML='<span>'+s[0]+'</span><b>'+money(s[1])+'</b>';$ (id).append(d)})}
 $('indicators').innerHTML='';[['اقتصاد',Math.min(100,n.gold/30)],['توسعه',Math.min(100,Object.values(n.buildings).reduce((a,b)=>a+b,0)*15)],['فناوری',Math.min(100,n.technologies.length*25)],['منابع',Math.min(100,(n.food+n.energy)/30)],['ثبات',Math.max(0,100-n.upkeep_per_hour/5)]].forEach(([name,val])=>{const d=document.createElement('div');d.innerHTML='<div class="rowline"><span>'+name+'</span><b>'+Math.round(val)+'٪</b></div><div class="bar"><i style="width:'+Math.max(0,Math.min(100,val))+'%"></i></div>';$('indicators').append(d)});
 $('events').innerHTML='';(state.events||[]).forEach(e=>{const d=document.createElement('div');d.className='rowline';d.textContent=e.message;$('events').append(d)});if(!state.events.length)$('events').textContent='هنوز گزارشی ثبت نشده است.';
-renderActions();await loadCountries()}
+renderActions();if(loadMap)await loadCountries()}
 function row(title,desc,action){const d=document.createElement('div');d.className='action';const t=document.createElement('div');t.innerHTML='<b>'+title+'</b><div class="small">'+desc+'</div>';d.append(t,action);return d}
 function renderActions(){const n=state.nation;$('buildingList').innerHTML='';Object.entries(state.buildings_catalog).forEach(([k,v])=>$('buildingList').append(row(v.name,'هزینه '+money(v.cost)+' طلا · '+v.desc+' · تعداد: '+money(n.buildings[k]||0),button('ساخت',async()=>{await api('/api/world/'+world+'/build/'+k,'POST');await refresh()}))));
 $('techList').innerHTML='';Object.entries(state.tech_catalog).forEach(([k,v])=>{const done=n.technologies.includes(k);$('techList').append(row(v.name,v.desc+' · '+money(v.cost)+' دانش',button(done?'تکمیل‌شده':'پژوهش',async()=>{await api('/api/world/'+world+'/research/'+k,'POST');await refresh()},done)))});
@@ -384,6 +405,6 @@ async function loadRank(){const d=await api('/api/world/'+world+'/leaderboard');
 async function openDashboard(){ $('notice').classList.add('hidden');nav('home');await refresh();await loadDiplomacy();await loadRank()}
 async function start(){if(tg){tg.ready();tg.expand()}if(!initData){msg('بازی را از دکمهٔ منوی ربات تلگرام باز کن.');return}try{boot=await api('/api/bootstrap');if(boot.my_claims.length){world=boot.my_claims[0].world_id;await openDashboard()}else{world='world-1';nav('map');await loadCountries()}}catch(e){msg(e.message)}}
 $('zoomIn').onclick=()=>globe&&globe.pointOfView({altitude:Math.max(.8,globe.pointOfView().altitude*.8)},500);$('zoomOut').onclick=()=>globe&&globe.pointOfView({altitude:Math.min(4,globe.pointOfView().altitude*1.2)},500);
-start();
+start();setInterval(()=>{if(boot&&state)refresh(false).catch(()=>{})},5000);
 })();
 </script></body></html>"""
