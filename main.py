@@ -203,7 +203,7 @@ def claim(world_id:str,country_code:str,x_telegram_init_data:str=Header(default=
    db.execute("INSERT INTO claims(world_id,country_code,country_name,telegram_id,username,display_name,created_at) VALUES(?,?,?,?,?,?,?)",
     (world_id,country[0],country[1],uid,p.get("username"),p.get("first_name",""),int(time.time())))
    db.execute("INSERT INTO nations(world_id,telegram_id,last_tick,created_at) VALUES(?,?,?,?)",(world_id,uid,int(time.time()),int(time.time())))
-  db.execute("INSERT INTO national_profiles(world_id,telegram_id) VALUES(?,?)",(world_id,uid))
+   db.execute("INSERT INTO national_profiles(world_id,telegram_id) VALUES(?,?)",(world_id,uid))
    db.execute("INSERT INTO events(world_id,telegram_id,message,created_at) VALUES(?,?,?,?)",(world_id,uid,"کشور "+country[1]+" تأسیس شد.",int(time.time())))
    db.commit()
   except (sqlite3.IntegrityError, psycopg.IntegrityError):
