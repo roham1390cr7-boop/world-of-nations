@@ -77,7 +77,8 @@ def init_db():
     """CREATE TABLE IF NOT EXISTS seasons(world_id TEXT PRIMARY KEY,season_no BIGINT NOT NULL,started_at BIGINT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS treaties(id BIGSERIAL PRIMARY KEY,world_id TEXT NOT NULL,from_id BIGINT NOT NULL,to_id BIGINT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at BIGINT NOT NULL,UNIQUE(world_id,from_id,to_id,kind))""",
     """CREATE TABLE IF NOT EXISTS events(id BIGSERIAL PRIMARY KEY,world_id TEXT NOT NULL,telegram_id BIGINT NOT NULL,message TEXT NOT NULL,created_at BIGINT NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS income_state(world_id TEXT NOT NULL,telegram_id BIGINT NOT NULL,last_paid BIGINT NOT NULL,remainder DOUBLE PRECISION NOT NULL DEFAULT 0,PRIMARY KEY(world_id,telegram_id))"""
+    """CREATE TABLE IF NOT EXISTS income_state(world_id TEXT NOT NULL,telegram_id BIGINT NOT NULL,last_paid BIGINT NOT NULL,remainder DOUBLE PRECISION NOT NULL DEFAULT 0,PRIMARY KEY(world_id,telegram_id))""",
+    """CREATE TABLE IF NOT EXISTS national_profiles(world_id TEXT NOT NULL,telegram_id BIGINT NOT NULL,population BIGINT NOT NULL DEFAULT 1000000,happiness BIGINT NOT NULL DEFAULT 70,tax_rate BIGINT NOT NULL DEFAULT 10,education BIGINT NOT NULL DEFAULT 20,infrastructure BIGINT NOT NULL DEFAULT 15,PRIMARY KEY(world_id,telegram_id))"""
    ]
    for statement in ddl: db.execute(statement)
    for w in WORLDS: db.execute('INSERT INTO seasons(world_id,season_no,started_at) VALUES(?,1,?) ON CONFLICT(world_id) DO NOTHING',(w['id'],int(time.time())))
@@ -88,6 +89,7 @@ def init_db():
    db.execute("""CREATE TABLE IF NOT EXISTS treaties(id INTEGER PRIMARY KEY AUTOINCREMENT,world_id TEXT NOT NULL,from_id INTEGER NOT NULL,to_id INTEGER NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at INTEGER NOT NULL,UNIQUE(world_id,from_id,to_id,kind))""")
    db.execute("""CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,world_id TEXT NOT NULL,telegram_id INTEGER NOT NULL,message TEXT NOT NULL,created_at INTEGER NOT NULL)""")
    db.execute("CREATE TABLE IF NOT EXISTS income_state(world_id TEXT NOT NULL,telegram_id INTEGER NOT NULL,last_paid INTEGER NOT NULL,remainder REAL NOT NULL DEFAULT 0,PRIMARY KEY(world_id,telegram_id))")
+   db.execute("CREATE TABLE IF NOT EXISTS national_profiles(world_id TEXT NOT NULL,telegram_id INTEGER NOT NULL,population INTEGER NOT NULL DEFAULT 1000000,happiness INTEGER NOT NULL DEFAULT 70,tax_rate INTEGER NOT NULL DEFAULT 10,education INTEGER NOT NULL DEFAULT 20,infrastructure INTEGER NOT NULL DEFAULT 15,PRIMARY KEY(world_id,telegram_id))")
    for w in WORLDS: db.execute('INSERT OR IGNORE INTO seasons(world_id,season_no,started_at) VALUES(?,1,?)',(w['id'],int(time.time())))
   db.commit()
 @app.on_event("startup")
@@ -120,6 +122,8 @@ def ensure_nation(db,world_id,uid):
 
 def tick(db,world_id,uid):
  row=ensure_nation(db,world_id,uid); now=int(time.time())
+ db.execute("INSERT INTO national_profiles(world_id,telegram_id) VALUES(?,?) ON CONFLICT(world_id,telegram_id) DO NOTHING",(world_id,uid))
+ profile=db.execute("SELECT * FROM national_profiles WHERE world_id=? AND telegram_id=?",(world_id,uid)).fetchone()
  income=db.execute("SELECT * FROM income_state WHERE world_id=? AND telegram_id=?",(world_id,uid)).fetchone()
  if not income:
   db.execute("INSERT INTO income_state(world_id,telegram_id,last_paid,remainder) VALUES(?,?,?,0)",(world_id,uid,now)); last_paid=now; remainder=0.0
@@ -137,9 +141,14 @@ def tick(db,world_id,uid):
   factory=b.get("factory",0)*(14+(5 if "industry" in tech else 0))
   power=b.get("power",0)*(12+(4 if "energy" in tech else 0))
   lab=b.get("lab",0)*5
+  tax_income=int(int(profile["population"])*int(profile["tax_rate"])*hours/1000000)
   db.execute("""UPDATE nations SET food=MIN(food+?,100000),gold=MIN(gold+?,1000000),
    energy=MIN(energy+?,100000),research=MIN(research+?,100000),last_tick=?
-   WHERE world_id=? AND telegram_id=?""",(farm*hours,factory*hours,power*hours,lab*hours,now-(now%3600),world_id,uid))
+   WHERE world_id=? AND telegram_id=?""",(farm*hours,factory*hours+tax_income,power*hours,lab*hours,now-(now%3600),world_id,uid))
+  happiness=int(profile["happiness"])
+  if int(profile["tax_rate"])>=18: happiness=max(10,happiness-hours)
+  elif int(profile["tax_rate"])<=7: happiness=min(100,happiness+hours)
+  db.execute("UPDATE national_profiles SET happiness=? WHERE world_id=? AND telegram_id=?",(happiness,world_id,uid))
   row=db.execute("SELECT * FROM nations WHERE world_id=? AND telegram_id=?",(world_id,uid)).fetchone()
  return row
 
@@ -194,6 +203,7 @@ def claim(world_id:str,country_code:str,x_telegram_init_data:str=Header(default=
    db.execute("INSERT INTO claims(world_id,country_code,country_name,telegram_id,username,display_name,created_at) VALUES(?,?,?,?,?,?,?)",
     (world_id,country[0],country[1],uid,p.get("username"),p.get("first_name",""),int(time.time())))
    db.execute("INSERT INTO nations(world_id,telegram_id,last_tick,created_at) VALUES(?,?,?,?)",(world_id,uid,int(time.time()),int(time.time())))
+  db.execute("INSERT INTO national_profiles(world_id,telegram_id) VALUES(?,?)",(world_id,uid))
    db.execute("INSERT INTO events(world_id,telegram_id,message,created_at) VALUES(?,?,?,?)",(world_id,uid,"کشور "+country[1]+" تأسیس شد.",int(time.time())))
    db.commit()
   except (sqlite3.IntegrityError, psycopg.IntegrityError):
@@ -208,13 +218,25 @@ def state(world_id:str,x_telegram_init_data:str=Header(default="")):
  with db_connection() as db:
   r=tick(db,world_id,uid); db.commit()
   c=db.execute("SELECT country_name,country_code FROM claims WHERE world_id=? AND telegram_id=?",(world_id,uid)).fetchone()
+  profile=db.execute("SELECT * FROM national_profiles WHERE world_id=? AND telegram_id=?",(world_id,uid)).fetchone()
   season=db.execute("SELECT * FROM seasons WHERE world_id=?",(world_id,)).fetchone()
   treaties=db.execute("""SELECT t.*,c.country_name FROM treaties t JOIN claims c
    ON c.world_id=t.world_id AND c.telegram_id=CASE WHEN t.from_id=? THEN t.to_id ELSE t.from_id END
    WHERE t.world_id=? AND (t.from_id=? OR t.to_id=?) ORDER BY t.id DESC""",(uid,world_id,uid,uid)).fetchall()
   events=db.execute("SELECT message,created_at FROM events WHERE world_id=? AND telegram_id=? ORDER BY id DESC LIMIT 8",(world_id,uid)).fetchall()
  return {"country":dict(c),"nation":nation_json(r),"score":score(r),"season":{"number":season["season_no"],"ends_at":season["started_at"]+SEASON_SECONDS},
-  "treaties":[dict(t) for t in treaties],"events":[dict(e) for e in events],"buildings_catalog":BUILDINGS,"tech_catalog":TECHS}
+  "treaties":[dict(t) for t in treaties],"events":[dict(e) for e in events],"profile":dict(profile),"buildings_catalog":BUILDINGS,"tech_catalog":TECHS}
+
+@app.post("/api/world/{world_id}/policy/tax/{tax_rate}")
+def set_tax_policy(world_id:str,tax_rate:int,x_telegram_init_data:str=Header(default="")):
+ p=player_from_header(x_telegram_init_data); world_ok(world_id); uid=int(p["id"])
+ if tax_rate not in (5,8,10,12,15,18,20): raise HTTPException(400,"نرخ مالیات انتخابی معتبر نیست.")
+ with db_connection() as db:
+  tick(db,world_id,uid)
+  db.execute("UPDATE national_profiles SET tax_rate=? WHERE world_id=? AND telegram_id=?",(tax_rate,world_id,uid))
+  db.execute("INSERT INTO events(world_id,telegram_id,message,created_at) VALUES(?,?,?,?)",(world_id,uid,"نرخ مالیات کشور به "+str(tax_rate)+" درصد تغییر کرد.",int(time.time())))
+  db.commit()
+ return {"ok":True,"tax_rate":tax_rate}
 
 @app.post("/api/world/{world_id}/build/{kind}")
 def build(world_id:str,kind:str,x_telegram_init_data:str=Header(default="")):
@@ -358,7 +380,7 @@ h2{font-size:17px;margin:3px 0 12px}h3{font-size:15px;margin:4px 0 9px}.muted{co
 <div class="hero-card" data-go="army"><div class="emoji">🛡️</div><b>دفاع ملی</b><span>مدیریت توان دفاعی</span></div>
 </div><div class="card"><h3>گزارش‌های اخیر</h3><div id="events" class="muted">هنوز گزارشی ثبت نشده است.</div></div>
 </section>
-<section id="page-country" class="page"><div class="card"><h2>اطلاعات کشور</h2><div class="rowline"><b id="countryTitle">کشور</b><span class="badge">عضو جهان</span></div><div class="stats" id="countryStats"></div></div><div class="card"><h3>شاخص‌های ملی</h3><div id="indicators"></div></div></section>
+<section id="page-country" class="page"><div class="card"><h2>اطلاعات کشور</h2><div class="rowline"><b id="countryTitle">کشور</b><span class="badge">عضو جهان</span></div><div class="stats" id="countryStats"></div></div><div class="card"><h3>جامعه و کیفیت زندگی</h3><div class="stats" id="profileStats"></div><p class="muted">جمعیت، رضایت عمومی و آموزش با سیاست‌های کشور و گذر زمان تغییر می‌کنند.</p></div><div class="card"><h3>سیاست مالیاتی</h3><p class="muted">مالیات بیشتر درآمد خزانه را بالا می‌برد، اما نرخ‌های بالا به‌مرور رضایت عمومی را کاهش می‌دهند. مالیات کمتر رضایت را تقویت می‌کند.</p><div id="taxPolicy"></div></div><div class="card"><h3>شاخص‌های ملی</h3><div id="indicators"></div></div></section>
 <section id="page-economy" class="page"><div class="card"><h2>اقتصاد و سرمایه‌گذاری</h2><p class="muted">درآمد ساختمان‌های اقتصادی به‌صورت خودکار و با به‌روزرسانی هر ۵ ثانیه به خزانه واریز می‌شود.</p><div class="stats" id="economyStats"></div><div class="rowline"><span>درآمد روزانهٔ ساختمان‌ها</span><b class="green" id="dailyIncome">۰</b></div><div class="rowline"><span>پرداخت تقریبی هر ۵ ثانیه</span><b class="purple" id="fiveSecIncome">۰</b></div></div><div class="card"><h3>بخش‌های اقتصادی</h3><div class="hero"><div class="hero-card"><div class="emoji">🌾</div><b>کشاورزی</b><span>تولید و ذخیرهٔ غذا</span></div><div class="hero-card"><div class="emoji">🏗️</div><b>صنعت</b><span>درآمد و توسعهٔ تولید</span></div><div class="hero-card"><div class="emoji">⚡</div><b>انرژی</b><span>زیرساخت انرژی</span></div></div></div></section>
 <section id="page-buildings" class="page"><div class="card"><h2>ساخت‌وساز ملی</h2><div id="buildingList"></div></div></section>
 <section id="page-tech" class="page"><div class="card"><h2>پژوهش و فناوری</h2><div id="techList"></div></div></section>
@@ -410,7 +432,7 @@ $('indicators').innerHTML='';[['اقتصاد',Math.min(100,n.gold/30)],['توس�
 $('events').innerHTML='';(state.events||[]).forEach(e=>{const d=document.createElement('div');d.className='rowline';d.textContent=e.message;$('events').append(d)});if(!state.events.length)$('events').textContent='هنوز گزارشی ثبت نشده است.';
 renderActions();if(loadMap)await loadCountries()}
 function row(title,desc,action){const d=document.createElement('div');d.className='action';const t=document.createElement('div');t.innerHTML='<b>'+title+'</b><div class="small">'+desc+'</div>';d.append(t,action);return d}
-function renderActions(){const n=state.nation;$('buildingList').innerHTML='';Object.entries(state.buildings_catalog).forEach(([k,v])=>$('buildingList').append(row(v.name,'هزینه '+money(v.cost)+' طلا · '+v.desc+' · تعداد: '+money(n.buildings[k]||0),button('ساخت',async()=>{await api('/api/world/'+world+'/build/'+k,'POST');await refresh()}))));
+function renderActions(){const n=state.nation;const p=state.profile;$('profileStats').innerHTML='';[['👥 جمعیت',money(p.population)],['😊 رضایت عمومی',money(p.happiness)+'٪'],['📚 آموزش',money(p.education)+'٪'],['🏙️ زیرساخت',money(p.infrastructure)+'٪']].forEach(([k,v])=>{const d=document.createElement('div');d.className='stat';d.innerHTML='<span>'+k+'</span><b>'+v+'</b>';$('profileStats').append(d)});$('taxPolicy').innerHTML='';[5,8,10,12,15,18,20].forEach(rate=>{$('taxPolicy').append(row('مالیات '+rate+'٪',rate===p.tax_rate?'نرخ فعلی کشور':'درآمد و رضایت عمومی را تغییر می‌دهد',button(rate===p.tax_rate?'فعال':'انتخاب',async()=>{await api('/api/world/'+world+'/policy/tax/'+rate,'POST');await refresh(false)},rate===p.tax_rate))});$('buildingList').innerHTML='';Object.entries(state.buildings_catalog).forEach(([k,v])=>$('buildingList').append(row(v.name,'هزینه '+money(v.cost)+' طلا · '+v.desc+' · تعداد: '+money(n.buildings[k]||0),button('ساخت',async()=>{await api('/api/world/'+world+'/build/'+k,'POST');await refresh()}))));
 $('techList').innerHTML='';Object.entries(state.tech_catalog).forEach(([k,v])=>{const done=n.technologies.includes(k);$('techList').append(row(v.name,v.desc+' · '+money(v.cost)+' دانش',button(done?'تکمیل‌شده':'پژوهش',async()=>{await api('/api/world/'+world+'/research/'+k,'POST');await refresh()},done)))});
 $('armyList').innerHTML='';[1,5,10].forEach(a=>$('armyList').append(row('توسعهٔ شاخص دفاعی','هزینه '+money(a*35)+' طلا و '+money(a*10)+' غذا',button('افزودن '+a,async()=>{await api('/api/world/'+world+'/army/'+a,'POST');await refresh()}))));
 $('diplomacyList').innerHTML='';$('commsList').innerHTML='';$('rankList').innerHTML='';}
